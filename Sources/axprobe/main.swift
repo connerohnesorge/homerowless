@@ -124,8 +124,8 @@ Task.detached {
                 print("| \(n) | — | not running | | | | | |"); continue
             }
             if !args.naive {
-                let o = compat.prepare(pid: app.processIdentifier, bundleID: app.bundleIdentifier, bundleURL: app.bundleURL, voiceOverRunning: false)
-                if o == .setManual { try? await Task.sleep(nanoseconds: 200_000_000) }
+                compat.prepare(pid: app.processIdentifier, bundleID: app.bundleIdentifier, bundleURL: app.bundleURL, voiceOverRunning: NSWorkspace.shared.isVoiceOverEnabled)
+                try? await Task.sleep(nanoseconds: compat.settleNanoseconds(pid: app.processIdentifier))
             }
             guard let w = focusedWindow(app) else { print("| \(n) | — | no window | | | | | |"); continue }
             let r = await runScan(w, naive: args.naive, repeatN: max(args.repeatN, 5), quiet: true)
@@ -139,9 +139,9 @@ Task.detached {
         let before = await runScan(w, naive: false, repeatN: 3, quiet: true)
         print(String(format: "before prepare: elements=%d visited=%d p50=%.1fms", before.count, before.stats.visited, before.p50))
         let compat = AppCompat()
-        let o = compat.prepare(pid: app.processIdentifier, bundleID: app.bundleIdentifier, bundleURL: app.bundleURL, voiceOverRunning: false)
+        let o = compat.prepare(pid: app.processIdentifier, bundleID: app.bundleIdentifier, bundleURL: app.bundleURL, voiceOverRunning: NSWorkspace.shared.isVoiceOverEnabled)
         print("prepare -> \(o)")
-        try? await Task.sleep(nanoseconds: o == .setEnhanced ? 2_300_000_000 : 200_000_000)
+        try? await Task.sleep(nanoseconds: compat.settleNanoseconds(pid: app.processIdentifier))
         guard let w2 = focusedWindow(app) else { return }
         let after = await runScan(w2, naive: false, repeatN: 3, quiet: true)
         print(String(format: "after:  elements=%d visited=%d p50=%.1fms", after.count, after.stats.visited, after.p50))

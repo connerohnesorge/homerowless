@@ -13,8 +13,19 @@ public struct AppCompatConfig: Sendable, Hashable {
 public final class AppCompat: @unchecked Sendable {
     private let lock = NSLock()
     private var handled = Set<pid_t>()
+    private var enabledAttributes: [pid_t: AXAttribute] = [:]
+    private var readyAt: [pid_t: TimeInterval] = [:]
+    private let readFlag: (pid_t, AXAttribute) -> Bool?
+    private let setFlag: (pid_t, AXAttribute) -> AXError
     public var config = AppCompatConfig()
-    public init() {}
+    public convenience init() {
+        self.init(readFlag: { AXElement.application(pid: $0).bool($1) },
+                  setFlag: { AXElement.application(pid: $0).set($1, bool: true) })
+    }
+    init(readFlag: @escaping (pid_t, AXAttribute) -> Bool?,
+         setFlag: @escaping (pid_t, AXAttribute) -> AXError) {
+        self.readFlag = readFlag; self.setFlag = setFlag
+    }
 
     /// Detect without IPC: look for the Chromium/Electron framework inside the bundle.
     public static func isChromiumLike(bundleURL: URL?) -> Bool {
@@ -32,31 +43,64 @@ public final class AppCompat: @unchecked Sendable {
 
     public enum Outcome: Sendable, Equatable { case alreadyHandled, notNeeded, setManual, setEnhanced }
 
+    /// Chrome returns kAXErrorNotImplemented for AXEnhancedUserInterface writes it does honor, so read the flag back.
+    private func enable(_ pid: pid_t, _ attribute: AXAttribute) -> Bool {
+        setFlag(pid, attribute) == .success || readFlag(pid, attribute) == true
+    }
+
     /// Call before scanning. Returns whether a settle-and-retry is warranted (true on first-time set).
     @discardableResult
     public func prepare(pid: pid_t, bundleID: String?, bundleURL: URL?, voiceOverRunning: Bool) -> Outcome {
         lock.lock(); defer { lock.unlock() }
-        if handled.contains(pid) { return .alreadyHandled }
-        handled.insert(pid)
-        let app = AXElement.application(pid: pid)
+        if handled.contains(pid) {
+            // Other accessibility clients can disable the flag without restarting the browser.
+            if let attribute = enabledAttributes[pid],
+               (readyAt[pid] ?? 0) <= ProcessInfo.processInfo.systemUptime,
+               readFlag(pid, attribute) == false {
+                handled.remove(pid)
+                enabledAttributes.removeValue(forKey: pid)
+                readyAt.removeValue(forKey: pid)
+            } else { return .alreadyHandled }
+        }
         var outcome: Outcome = .notNeeded
-        if Self.isChromiumLike(bundleURL: bundleURL) {
-            // Electron honors AXManualAccessibility. Chrome and other Chromium browsers reject it as unsupported and only
-            // build the web tree for AXEnhancedUserInterface, which they debounce for ~2s (chrome_browser_application_mac.mm).
-            if app.set(.manualAccessibility, bool: true) == .success {
+        var attribute: AXAttribute?
+        let chromium = Self.isChromiumLike(bundleURL: bundleURL)
+        if chromium {
+            if enable(pid, .manualAccessibility) {
+                attribute = .manualAccessibility
                 outcome = .setManual
-            } else if !voiceOverRunning {
-                _ = app.set(.enhancedUserInterface, bool: true)
+            } else if !voiceOverRunning, enable(pid, .enhancedUserInterface) {
+                attribute = .enhancedUserInterface
                 outcome = .setEnhanced
             }
         }
-        if let b = bundleID, config.enhancedUIBundleIDs.contains(b), !voiceOverRunning {
-            _ = app.set(.enhancedUserInterface, bool: true)
+        let enhanced = bundleID.map { config.enhancedUIBundleIDs.contains($0) } ?? false
+        if enhanced, !voiceOverRunning, attribute != .enhancedUserInterface,
+           enable(pid, .enhancedUserInterface) {
+            attribute = .enhancedUserInterface
             outcome = .setEnhanced
         }
+        if let attribute {
+            handled.insert(pid)
+            enabledAttributes[pid] = attribute
+            let delay = outcome == .setEnhanced ? 2.3 : Double(max(0, config.settleMilliseconds)) / 1000
+            readyAt[pid] = ProcessInfo.processInfo.systemUptime + delay
+        } else if !chromium && !enhanced {
+            handled.insert(pid)
+        }
+        // Failed writes and VoiceOver-owned activation must remain retryable.
         return outcome
     }
 
-    public func forget(pid: pid_t) { lock.lock(); handled.remove(pid); lock.unlock() }
+    /// Shared by warmup and scans: an already-handled process may still be settling.
+    public func settleNanoseconds(pid: pid_t) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return UInt64(max(0, (readyAt[pid] ?? 0) - ProcessInfo.processInfo.systemUptime) * 1_000_000_000)
+    }
+
+    public func forget(pid: pid_t) {
+        lock.lock(); defer { lock.unlock() }
+        handled.remove(pid); enabledAttributes.removeValue(forKey: pid); readyAt.removeValue(forKey: pid)
+    }
     public func isHandled(pid: pid_t) -> Bool { lock.lock(); defer { lock.unlock() }; return handled.contains(pid) }
 }

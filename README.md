@@ -59,7 +59,7 @@ swift run axprobe scrolls --app Safari
 
 - If "Blocked by secure input" appears, some process holds Secure Keyboard Entry. Password fields do this legitimately; a stale `loginwindow` holder clears when you lock and unlock the screen.
 - Java/Swing apps (JetBrains IDEs) expose no usable accessibility tree. Use the grid fallback (auto-selected when the tree is unusable, or force it per app in config).
-- Chromium/Electron apps get `AXManualAccessibility` set automatically; the first activation after launch may take an extra ~150ms while Chromium builds its tree.
+- Chromium/Electron accessibility is enabled in the running app; no Chrome launch flags or remote-debugging port are required. Electron uses `AXManualAccessibility`; browsers that reject it use `AXEnhancedUserInterface`, which Chrome debounces for about two seconds. The first scan waits for activation before starting its traversal timeout. Failed activation is retried, and flags observed disabled are reapplied.
 
 ## Layout
 

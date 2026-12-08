@@ -184,8 +184,8 @@ public final class ModeCoordinator {
         let bundleID = app.bundleIdentifier, bundleURL = app.bundleURL, voiceOver = NSWorkspace.shared.isVoiceOverEnabled
         warmTask = Task.detached(priority: .utility) {
             // Prepare on activation, not on the hotkey: Chrome waits ~2s after AXEnhancedUserInterface before building the tree.
-            let outcome = compat.prepare(pid: pid, bundleID: bundleID, bundleURL: bundleURL, voiceOverRunning: voiceOver)
-            if outcome == .setEnhanced { try? await Task.sleep(nanoseconds: 2_300_000_000) }
+            compat.prepare(pid: pid, bundleID: bundleID, bundleURL: bundleURL, voiceOverRunning: voiceOver)
+            try? await Task.sleep(nanoseconds: compat.settleNanoseconds(pid: pid))
             for attempt in 0..<3 {
                 if Task.isCancelled { return }
                 let ax = AXApplication(pid: pid)
@@ -209,6 +209,16 @@ public final class ModeCoordinator {
         return (AXWindow(pid: app.processIdentifier, element: w, frame: clamped), app)
     }
 
+    private func armScanTimeout() {
+        timeoutTask?.cancel()
+        let timeout = config.scanTimeout
+        timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.handle(.scanTimeout)
+        }
+    }
+
     private func startScan() {
         elements = []; hints = []; markers = []; isGrid = false
         overlay.render(.empty)
@@ -221,16 +231,14 @@ public final class ModeCoordinator {
         let forceGrid = front?.bundleIdentifier.map { cfg.gridForcedBundleIDs.contains($0) } ?? false
         let voiceOver = NSWorkspace.shared.isVoiceOverEnabled
         timeoutTask?.cancel()
-        timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(cfg.scanTimeout * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.handle(.scanTimeout)
-        }
         scanTask = Task.detached(priority: .userInitiated) { [weak self] in
             // All AX work happens here, off the main thread (R2).
             guard let front else { await self?.scanFinished([], grid: false, window: nil); return }
-            let outcome = compat.prepare(pid: front.processIdentifier, bundleID: front.bundleIdentifier, bundleURL: front.bundleURL, voiceOverRunning: voiceOver)
-            if outcome == .setManual { try? await Task.sleep(nanoseconds: UInt64(cfg.compat.settleMilliseconds) * 1_000_000) }
+            compat.prepare(pid: front.processIdentifier, bundleID: front.bundleIdentifier, bundleURL: front.bundleURL, voiceOverRunning: voiceOver)
+            try? await Task.sleep(nanoseconds: compat.settleNanoseconds(pid: front.processIdentifier))
+            if Task.isCancelled { return }
+            // Chrome's two-second activation delay is not part of the traversal budget.
+            await self?.armScanTimeout()
             let ax = AXApplication(pid: front.processIdentifier)
             guard let w = ax.focusedWindow(), let f = w.frame() else { await self?.scanFinished([], grid: false, window: nil); return }
             let clamped = layout.clamp(f)
